@@ -1,4 +1,55 @@
-# RDPWrapTool v1.1.0
+# RDPWrapTool v1.1.1
+
+适配 2026-12 Windows 更新（`termsrv.dll 10.0.28000.3779`，KB5143578），修复「自动分析失败」。
+
+- 版本号：`1.1.1`
+- 发布文件：`RDPWrapTool.exe`（单文件，内置 `rdpwrap.dll` 与 `rdpwrap.ini`）
+- 上一版本：`v1.1.0`
+
+## 本次修复（重要）
+
+### 1. SingleUser 签名兼容 `lea edx,[reg+40h]` 的寄存器变化
+
+3779 只改了 `CSessionArbitrationHelper::IsSingleSessionPerUserEnabled` 里一条 `lea` 的基址寄存器：
+
+```text
+旧: 8D 57 40  (lea edx,[rdi+40h])  -> 新: 8D 53 40  (lea edx,[rbx+40h])
+```
+
+旧签名把 ModRM 写死为 `0x57`，导致 0 命中；旧式 `B0 01 C3` 兜底有 4 个候选、歧义被严格模式拒绝。
+现在 ModRM 通配并用 `(modrm & 0xF8) == 0x50`（mod=01、reg=edx、任意基址寄存器、位移仍是 `0x40`）过滤，
+其余 21 字节与"唯一命中"要求不变。整个 `.text` 恰好 1 处命中：match `0x2CD7A` → 补丁点 **`0x2CD81`**；
+该函数内引用了注册表值 `IsSingleSessionPerUser`（`0x2CE1F`/`0x2CEBF`），与函数语义一致。
+
+### 2. 新增「近失诊断」
+
+完整形状 0 命中时，用只保留尾部 `call [rip]; nop; test eax,eax; jz/jnz` 的放宽签名再扫一遍，
+把候选地址与上下文写进分析报告（`relaxed candidates`）。下次再遇到签名漂移可直接定位。
+
+### 3. 其余取点无需改动
+
+- LocalOnly `0xA5547`（`jmpshort`，`74 44 83 3D .. 02` 命中 1 处）
+- DefPolicy `0xAD50D`（`CDefPolicy_Query_r9d_rdi_jmp`）
+- SLInit `0xC0CC8`，布局 `0,4,8,10,1C,20,28,2C`（L2），`bInitialized=0x13BE28 ... bFUSEnabled=0x13BE54`
+
+## 验证记录（2026-12-14，Windows 10 Pro for Workstations 26H1 / build 28000.3779）
+
+| 项目 | 结果 |
+| --- | --- |
+| 修复前分析 | `FAILED`，`missing: SingleUser`（unified 0 命中，兜底 4 候选歧义） |
+| 修复后分析 | `SUCCESS - all four patch points byte-verified`，`SingleUserOffset=0x2CD81` |
+| `--no-wpp` 回归 | 仍得 L2 布局，四个点全部通过 |
+| 部署校验 | `Stage=full Success=True Listen=True Evt258=True Evt17=False Patches=True SLInit=True` |
+| 3389 监听 | `0.0.0.0:3389` / `[::]:3389` Listen，`qwinsta` 显示 `rdp-tcp 65536 Listen` |
+| DLL 日志回读 | LocalOnly `EB`；SingleUser `B8 01 00 00 00 90 90`；DefPolicy `C7 87 38 06 00 00 00 01 00 00 EB`；SLInit 8 项回读一致 |
+| 版本回读 | `Version: 10.0.28000.3779` |
+
+仍建议人工确认：console 已登录后，用**同一账号** `mstsc /v:127.0.0.2`，`qwinsta` 应同时显示两个 Active 会话。
+
+> 注意：社区在线 INI（sebaxakerhtc，Updated 2026-11-16）仍只到 3365，尚未包含 3779；本次 section 由本工具本地推导生成。
+> 之后若再执行「在线更新(默认源)」会覆盖本地 INI 并丢失该 section（`[Main] LogFile` 也会回到不可写路径），需要重新分析/部署。
+
+## v1.1.0（上一版）
 
 本版本修复了「自动分析通过但多用户/远程自己仍不可用」的根本原因，并让部署具备校验与自动回滚能力。
 

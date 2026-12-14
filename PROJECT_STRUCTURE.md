@@ -302,13 +302,16 @@ GeneratedManifestPath= <工具数据目录>\rdpwrap.generated.txt
   `SlInitLayoutResolver` 推导 SLInit 数据块。
 - 生成对应的 INI section，并在报告里输出「SLInit 证据表」（变量 / 地址 / delta / 存储形态 / 证据来源）。
 - 调用 `OffsetVerifier` 做严格验证。
+- SingleUser 签名对 `lea edx,[reg+0x40]` 的基址寄存器不敏感（ModRM 通配 + `(modrm & 0xF8) == 0x50` 结构过滤），
+  其余字节与"唯一命中"要求不变；完整形状 0 命中时输出 `relaxed candidates` 近失诊断。
 
 注意：
 
 - 自动分析不是保证未来所有 Windows 版本 100% 成功。
 - 当前策略是“验证通过才写入，验证失败就拒绝修改 INI”。
 - 未来 Windows 如果大改 `termsrv.dll` 结构，正确表现应该是分析失败，而不是写入不可靠配置。
-- SLInit 布局的完整推导算法与实测基准表见「第十二节」。
+- SLInit 布局的完整推导算法与实测基准表见「第十二节」；签名漂移（如 10.0.28000.3779 的 SingleUser 寄存器变化）
+  与处理办法见「第十二节 12.4」。
 
 ### `OffsetVerifier.cs`
 
@@ -834,6 +837,39 @@ rdpwrap 的 `[版本-SLInit]` 段给出的是 `CSLQuery::Initialize` 里 8 个�
 
 三个代码补丁点（LocalOnly / SingleUser / DefPolicy）与社区 `[10.0.28000.2804]` 的四个偏移**统一相差 0x760**，
 补丁码也完全一致，说明这些点位一直是找对的——出问题的只有 SLInit 数据块。
+
+### 12.4 Windows 更新后签名漂移（SingleUser 例：`10.0.28000.3779`，2026-12-14）
+
+`SlInitLayoutResolver` 是从二进制推导的，不依赖固定表；但 LocalOnly / SingleUser / DefPolicy 仍然靠**指令形状签名**定位。
+Windows 累积更新会重新编译 `termsrv.dll`，寄存器分配、指令长度都可能变化。2026-12-14 的 KB5143578 就只改了一处寄存器：
+
+```text
+旧签名: 8D 57 40 48 8D 4D 90 48 FF 15 ?? ?? ?? ?? 0F 1F 44 00 00 85 C0 0F (84|85)
+             ^^ lea edx,[rdi+40h]
+3779:   8D 53 40 48 8D 4D 90 48 FF 15 ?? ?? ?? ?? 0F 1F 44 00 00 85 C0 0F 84 88 01 00 00
+             ^^ lea edx,[rbx+40h]   （其余 21 字节完全相同）
+```
+
+旧写法把 ModRM 也写死为 `0x57`，导致 0 命中；旧式 `B0 01 C3` 兜底有 4 个候选而被严格模式拒绝。
+现在的写法：ModRM 通配 + 结构过滤 `(modrm & 0xF8) == 0x50`（`mod=01`、`reg=edx`、任意基址寄存器、位移仍是 `0x40`），
+其余字节与"必须唯一命中"的规则不变。整个 `.text` 只有 1 处命中：match `0x2CD7A` → 补丁点（call 指令）`0x2CD81`；
+该函数内引用了注册表值 `IsSingleSessionPerUser`（`0x2CE1F`、`0x2CEBF`），与 `IsSingleSessionPerUserEnabled` 语义一致。
+
+新增「近失诊断」：完整形状 0 命中时，用只保留尾部 `call [rip]; nop; test eax,eax; jz/jnz` 的放宽签名再扫一遍，
+把候选地址与上下文十六进制写进分析报告。下次再遇到签名漂移，看报告里的 `relaxed candidates` 即可定位，
+不必手工反汇编。
+
+`10.0.28000.3779` 实测基准（2026-12-14）：
+
+| 补丁点 | 偏移 | 补丁码 | 回读 |
+| --- | --- | --- | --- |
+| LocalOnly | `0xA5547` | `jmpshort` | `EB` |
+| SingleUser | `0x2CD81` | `mov_eax_1_nop_2` | `B8 01 00 00 00 90 90` |
+| DefPolicy | `0xAD50D` | `CDefPolicy_Query_r9d_rdi_jmp` | `C7 87 38 06 00 00 00 01 00 00 EB` |
+| SLInit | `0xC0CC8` | hook + L2 布局 | `bInitialized=0x13BE28 ... bFUSEnabled=0x13BE54` |
+
+**维护提示**：遇到"分析失败"时，先看报告缺哪个点，再按该点签名放宽/补形状；改完必须 `--no-wpp` 回归（应仍得同一布局）
+并核对 `.text` 唯一命中，必要时用 `--selftest-bad-layout` 验证安全网。
 
 ## 十三、部署校验与回滚机制
 

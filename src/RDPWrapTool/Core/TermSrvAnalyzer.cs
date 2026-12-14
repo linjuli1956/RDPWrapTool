@@ -253,17 +253,27 @@ public class TermSrvAnalyzer
     private void FindSingleUser(PEAnalyzer pe, int codeStart, int codeSize, AnalysisResult result, Action<string> Rep)
     {
         // Unified shape (byte-verified on 19041, 26100 & 28000):
-        //   8D 57 40               lea edx, [rdi+40h]
+        //   8D 57 40               lea edx, [rdi+40h]   (base register may vary per build)
         //   48 8D 4D 90            lea rcx, [rbp-70h]
         //   48 FF 15 xx xx xx xx   call qword [rip+x]   <- patch 7 bytes (mov eax,1 + nop*2)
         //   0F 1F 44 00 00         nop dword [rax+0]
         //   85 C0                  test eax, eax
         //   0F 84/85 ..            jz/jnz near (jz on Win11, jnz on Win10)
-        var sig = new byte?[] { 0x8D, 0x57, 0x40, 0x48, 0x8D, 0x4D, 0x90, 0x48, 0xFF, 0x15, null, null, null, null, 0x0F, 0x1F, 0x44, 0x00, 0x00, 0x85, 0xC0, 0x0F, null };
+        //
+        // 10.0.28000.3779 changed ONLY the base register of the first lea:
+        //   8D 57 40 (lea edx,[rdi+40h]) -> 8D 53 40 (lea edx,[rbx+40h]).
+        // So byte 1 (ModRM) is a wildcard with a structural filter: mod=01,
+        // reg=edx(010) and any r/m (0x50..0x57); the displacement stays 0x40.
+        // Everything after the lea must still match exactly, and the hit must be unique.
+        var sig = new byte?[] { 0x8D, null, 0x40, 0x48, 0x8D, 0x4D, 0x90, 0x48, 0xFF, 0x15, null, null, null, null, 0x0F, 0x1F, 0x44, 0x00, 0x00, 0x85, 0xC0, 0x0F, null };
         var matches = pe.FindAllPatterns(sig, codeStart, codeSize)
-            .Where(m => m + 23 <= codeStart + codeSize && (pe.ReadByte(m + 22) == 0x84 || pe.ReadByte(m + 22) == 0x85))
+            .Where(m => m + 23 <= codeStart + codeSize
+                        && (pe.ReadByte(m + 1) & 0xF8) == 0x50          // lea edx,[reg+40h]
+                        && (pe.ReadByte(m + 22) == 0x84 || pe.ReadByte(m + 22) == 0x85))
             .ToList();
-        Rep($"[*] unified signature (lea edx/rcx; call [rip]; nop; test eax,eax; jz/jnz): {matches.Count} match(es)");
+        Rep($"[*] unified signature (lea edx,[reg+40h]; lea rcx,[rbp-70h]; call [rip]; nop; test eax,eax; jz/jnz): {matches.Count} match(es)");
+        foreach (var m in matches)
+            Rep($"    candidate match@0x{pe.OffsetToRVA(m):X} (lea modrm {pe.ReadByte(m + 1):X2}) -> patch 0x{pe.OffsetToRVA(m + 7):X}");
 
         if (matches.Count == 1)
         {
@@ -276,6 +286,18 @@ public class TermSrvAnalyzer
             Rep("[-] SingleUser: ambiguous signature matches, rejected (strict).");
             return;
         }
+
+        // Near-miss diagnostics: if the full shape did not match, look for the tail only
+        // (call [rip]; nop; test eax,eax; jz/jnz). A newly changed lea/register shows up here,
+        // so the next Windows update can be diagnosed without disassembling by hand.
+        var relaxedSig = new byte?[] { 0x48, 0xFF, 0x15, null, null, null, null, 0x0F, 0x1F, 0x44, 0x00, 0x00, 0x85, 0xC0, 0x0F, null };
+        var relaxed = pe.FindAllPatterns(relaxedSig, codeStart, codeSize)
+            .Where(m => m + 16 <= codeStart + codeSize
+                        && (pe.ReadByte(m + 15) == 0x84 || pe.ReadByte(m + 15) == 0x85))
+            .ToList();
+        Rep($"[i] relaxed candidates (call [rip]; nop; test eax,eax; jz/jnz only): {relaxed.Count}");
+        foreach (var m in relaxed.Take(12))
+            Rep($"    relaxed 0x{pe.OffsetToRVA(m):X}: {OffsetVerifier.Hex(pe, m - 7, Math.Min(30, pe.DataLength - Math.Max(0, m - 7)))}");
 
         // Old shape: B0 01 C3 (mov al,1; ret) leaf function at CC boundary -> patch the 01 with 00
         Rep("[*] trying old-shape fallback (B0 01 C3 leaf)...");
